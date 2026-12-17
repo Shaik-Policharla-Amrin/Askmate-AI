@@ -1,4 +1,3 @@
-﻿# Askmate-AI
 # 🤖 AskMate AI – LLM-Powered Intelligent Chatbot
 
 An intelligent conversational AI assistant built using Python, Streamlit, and Google's Gemini API. AskMate AI combines conversational context, LLM-powered responses, and Python function calling to support learning, problem-solving, and everyday productivity tasks.
