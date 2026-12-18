@@ -7,32 +7,45 @@ import os
 import sqlite3
 import uuid
 from contextlib import closing
+
 import streamlit as st
-import os
-from rag import get_user_collection, index_pdf, retrieve_context
-from google.genai import types
 from dotenv import load_dotenv
 from google import genai
+from google.genai import types
 
+from rag import (
+    delete_document,
+    get_user_collection,
+    index_pdf,
+    list_documents,
+    retrieve_context,
+)
+
+# set_page_config must be the first Streamlit command
+st.set_page_config(page_title="AskMate AI", page_icon="🤖", layout="centered")
+
+# ---------- 1. Setup ----------
 load_dotenv()
 
-try:
-    API_KEY = st.secrets.get("GEMINI_API_KEY") or os.getenv("GEMINI_API_KEY")
-    MODEL = st.secrets.get("GEMINI_MODEL") or os.getenv("GEMINI_MODEL", "")
 
-except Exception:
-    API_KEY = os.getenv("GEMINI_API_KEY")
-    MODEL = os.getenv("GEMINI_MODEL", "")
+def get_setting(name):
+    try:
+        value = st.secrets.get(name)  # Streamlit Cloud secrets
+    except Exception:
+        value = None  # no secrets file locally
+    return (value or os.getenv(name) or "").strip()
 
-MODEL = MODEL.strip() if MODEL else ""
+
+API_KEY = get_setting("GEMINI_API_KEY")
+MODEL = get_setting("GEMINI_MODEL")
 
 if not API_KEY or not MODEL:
-    st.error("Gemini credentials are missing. Check Streamlit Secrets.")
+    st.error("Add GEMINI_API_KEY and GEMINI_MODEL to your .env file or Streamlit Secrets.")
     st.stop()
 
 client = genai.Client(api_key=API_KEY)
 
-# No colors here: Streamlit then follows your system's light or dark mode.
+# No colors here: Streamlit follows your system's light or dark mode.
 st.markdown("""
 <style>
     .stButton button, .stFormSubmitButton button { border-radius: 12px; }
@@ -71,6 +84,7 @@ def sign_up(name, password):
         db("INSERT INTO users VALUES (?, ?, ?)", (name, salt, hash_password(password, salt)))
     except sqlite3.IntegrityError:
         return "That username is taken. Try another one."
+    return None
 
 
 if "user" not in st.session_state:
@@ -100,6 +114,7 @@ if "user" not in st.session_state:
     st.stop()
 
 user = st.session_state.user
+collection = get_user_collection(user)
 
 # ---------- 4. Python tools ----------
 OPERATORS = {
@@ -153,6 +168,8 @@ Explain in simple words, with short steps and examples.
 Use your tools for calculations, word counts and study plans."""
 
 # ---------- 5. Sidebar ----------
+st.session_state.setdefault("upload_round", 0)
+
 with st.sidebar:
     st.header("🤖 AskMate AI")
 
@@ -161,27 +178,45 @@ with st.sidebar:
         st.rerun()
 
     st.caption("Your chats")
-
-    for cid, title in db(
-        "SELECT id, title FROM chats WHERE user = ? ORDER BY rowid DESC",
-        (user,)
-    ):
-        if st.button(title, key=cid, width="stretch"):
+    for cid, title in db("SELECT id, title FROM chats WHERE user = ? ORDER BY rowid DESC", (user,)):
+        if st.button(title, key=f"chat_{cid}", width="stretch"):
             st.session_state.chat_id = cid
+            st.rerun()
+
+    if st.session_state.get("chat_id") and st.button("Delete this chat", width="stretch"):
+        db("DELETE FROM chats WHERE id = ? AND user = ?", (st.session_state.pop("chat_id"), user))
+        st.rerun()
+
+    st.divider()
+    st.caption("Your documents")
+    files = st.file_uploader(
+        "Upload PDFs",
+        type="pdf",
+        accept_multiple_files=True,
+        key=f"uploader_{st.session_state.upload_round}",
+        label_visibility="collapsed",
+    )
+    if files and st.button("Add to my documents", width="stretch"):
+        with st.spinner("Reading your PDFs..."):
+            for pdf in files:
+                try:
+                    count = index_pdf(client, collection, pdf)
+                    st.toast(f"{pdf.name}: added ({count} parts)")
+                except Exception as e:
+                    st.error(f"{pdf.name}: {e}")
+                    st.stop()
+        st.session_state.upload_round += 1
+        st.rerun()
+
+    for doc in list_documents(collection):
+        left, right = st.columns([5, 1])
+        left.write(f"📄 {doc}")
+        if right.button("✕", key=f"del_{doc}", help=f"Remove {doc}"):
+            delete_document(collection, doc)
             st.rerun()
 
     st.divider()
     st.write(f"👤 {user}")
-
-    if st.session_state.get("chat_id") and st.button(
-        "Delete this chat", width="stretch"
-    ):
-        db(
-            "DELETE FROM chats WHERE id = ? AND user = ?",
-            (st.session_state.pop("chat_id"), user)
-        )
-        st.rerun()
-
     if st.button("Log out", width="stretch"):
         st.session_state.clear()
         st.rerun()
@@ -214,62 +249,35 @@ if question:
     with st.chat_message("user"):
         st.markdown(question)
 
-    # Build Gemini conversation history
-history = [
-    types.Content(
-        role="user" if m["role"] == "user" else "model",
-        parts=[
-            types.Part.from_text(text=m["content"])
-        ],
-    )
-    for m in messages
-]
+    history = [
+        types.Content(
+            role="user" if m["role"] == "user" else "model",
+            parts=[types.Part.from_text(text=m["content"])],
+        )
+        for m in messages
+    ]
 
-# Retrieve relevant document chunks
-retrieved = retrieve_context(
-    client,
-    collection,
-    question,
-    top_k=4
-)
-
-# Add retrieved context to the latest user message
-if retrieved:
-
-    context = "\n\n".join(
-        f"""
-        Source: {item['source']}
-        Page: {item['page']}
-        Content: {item['text']}
-        """
-        for item in retrieved
-    )
-
-    augmented_question = f"""
-    User question:
-    {question}
-
-    Retrieved document context:
-    {context}
-
-    Answer using the retrieved context when relevant.
-    Cite the source filename and page number.
-    If the documents do not contain the answer,
-    clearly say that the information was not found
-    in the uploaded documents.
-    """
-
-    history[-1] = types.Content(
-        role="user",
-        parts=[
-            types.Part.from_text(
-                text=augmented_question
-            )
-        ]
-    )
     with st.chat_message("assistant"):
         try:
             with st.spinner("Thinking..."):
+                # Add matching parts of the user's PDFs to the latest question only
+                retrieved = retrieve_context(client, collection, question, top_k=4)
+                if retrieved:
+                    context = "\n\n".join(
+                        f"Source: {r['source']} (page {r['page']})\n{r['text']}"
+                        for r in retrieved
+                    )
+                    history[-1] = types.Content(
+                        role="user",
+                        parts=[types.Part.from_text(text=(
+                            f"Question: {question}\n\n"
+                            f"Document excerpts:\n{context}\n\n"
+                            "Use the excerpts when they are relevant and mention the "
+                            "file name and page. If they do not contain the answer, "
+                            "say so and answer from general knowledge."
+                        ))],
+                    )
+
                 response = client.models.generate_content(
                     model=MODEL,
                     contents=history,
@@ -281,7 +289,7 @@ if retrieved:
                 )
             answer = response.text or "I couldn't generate a response. Please try again."
         except Exception as e:
-            st.error(f"Gemini request failed. Please try again. Details: {e}")
+            st.error(f"Something went wrong. Please try again. Details: {e}")
             st.stop()
 
     messages.append({"role": "assistant", "content": answer})
