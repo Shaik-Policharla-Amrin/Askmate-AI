@@ -14,6 +14,7 @@ from google import genai
 from google.genai import types
 
 from rag import (
+    MAX_DISTANCE,
     delete_document,
     get_user_collection,
     index_pdf,
@@ -168,8 +169,6 @@ Explain in simple words, with short steps and examples.
 Use your tools for calculations, word counts and study plans."""
 
 # ---------- 5. Sidebar ----------
-st.session_state.setdefault("upload_round", 0)
-
 with st.sidebar:
     st.header("🤖 AskMate AI")
 
@@ -187,33 +186,16 @@ with st.sidebar:
         db("DELETE FROM chats WHERE id = ? AND user = ?", (st.session_state.pop("chat_id"), user))
         st.rerun()
 
-    st.divider()
-    st.caption("Your documents")
-    files = st.file_uploader(
-        "Upload PDFs",
-        type="pdf",
-        accept_multiple_files=True,
-        key=f"uploader_{st.session_state.upload_round}",
-        label_visibility="collapsed",
-    )
-    if files and st.button("Add to my documents", width="stretch"):
-        with st.spinner("Reading your PDFs..."):
-            for pdf in files:
-                try:
-                    count = index_pdf(client, collection, pdf)
-                    st.toast(f"{pdf.name}: added ({count} parts)")
-                except Exception as e:
-                    st.error(f"{pdf.name}: {e}")
-                    st.stop()
-        st.session_state.upload_round += 1
-        st.rerun()
-
-    for doc in list_documents(collection):
-        left, right = st.columns([5, 1])
-        left.write(f"📄 {doc}")
-        if right.button("✕", key=f"del_{doc}", help=f"Remove {doc}"):
-            delete_document(collection, doc)
-            st.rerun()
+    docs = list_documents(collection)
+    if docs:
+        st.divider()
+        st.caption("Your documents (use + in the message box to add more)")
+        for doc in docs:
+            left, right = st.columns([5, 1])
+            left.write(f"📄 {doc}")
+            if right.button("✕", key=f"del_{doc}", help=f"Remove {doc}"):
+                delete_document(collection, doc)
+                st.rerun()
 
     st.divider()
     st.write(f"👤 {user}")
@@ -226,8 +208,15 @@ chat_id = st.session_state.get("chat_id")
 row = db("SELECT messages FROM chats WHERE id = ? AND user = ?", (chat_id, user))
 messages = json.loads(row[0][0]) if row else []
 
-typed = st.chat_input("Ask anything")
-question = typed
+typed = st.chat_input(
+    "Ask anything, or press + to add a PDF",
+    accept_file="multiple",
+    file_type=["pdf"],
+)
+question = typed.text.strip() if typed else None
+attached = list(typed.files) if typed else []
+attached_names = ", ".join(f.name for f in attached)
+chat_title = (question or attached_names or "")[:30]
 
 welcome = st.empty()
 if not messages and not typed:
@@ -243,11 +232,27 @@ for message in messages:
     with st.chat_message(message["role"]):
         st.markdown(message["content"])
 
-if question:
+if question or attached:
     welcome.empty()
-    messages.append({"role": "user", "content": question})
-    with st.chat_message("user"):
-        st.markdown(question)
+    shown = question or ""
+
+    if attached:
+        shown = f"📎 {attached_names}\n\n{shown}".strip()
+        with st.chat_message("user"):
+            st.markdown(shown)
+        with st.spinner("Reading your PDF..."):
+            for pdf in attached:
+                try:
+                    index_pdf(client, collection, pdf)
+                except Exception as e:
+                    st.error(f"{pdf.name}: {e}")
+                    st.stop()
+        question = question or "Summarize the document I just added in a few short points."
+    else:
+        with st.chat_message("user"):
+            st.markdown(shown)
+
+    messages.append({"role": "user", "content": shown})
 
     history = [
         types.Content(
@@ -261,7 +266,13 @@ if question:
         try:
             with st.spinner("Thinking..."):
                 # Add matching parts of the user's PDFs to the latest question only
-                retrieved = retrieve_context(client, collection, question, top_k=4)
+                history[-1] = types.Content(
+                    role="user", parts=[types.Part.from_text(text=question)]
+                )
+                retrieved = retrieve_context(
+                    client, collection, question, top_k=4,
+                    max_distance=None if attached else MAX_DISTANCE,
+                )
                 if retrieved:
                     context = "\n\n".join(
                         f"Source: {r['source']} (page {r['page']})\n{r['text']}"
@@ -299,5 +310,5 @@ if question:
     else:
         chat_id = st.session_state.chat_id = str(uuid.uuid4())
         db("INSERT INTO chats VALUES (?, ?, ?, ?)",
-           (chat_id, user, question[:30], json.dumps(messages)))
+           (chat_id, user, chat_title or question[:30], json.dumps(messages)))
     st.rerun()

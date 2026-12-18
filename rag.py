@@ -102,8 +102,8 @@ def delete_document(collection, filename):
         collection.delete(ids=existing["ids"])
 
 
-def retrieve_context(client, collection, question, top_k=4):
-    """Find the most relevant chunks for a question."""
+def retrieve_context(client, collection, question, top_k=4, max_distance=MAX_DISTANCE):
+    """Find the most relevant chunks. max_distance=None keeps all top_k chunks."""
     total = collection.count()
     if total == 0:
         return []
@@ -118,7 +118,7 @@ def retrieve_context(client, collection, question, top_k=4):
     for text, meta, distance in zip(
         results["documents"][0], results["metadatas"][0], results["distances"][0]
     ):
-        if distance <= MAX_DISTANCE:
+        if max_distance is None or distance <= max_distance:
             retrieved.append(
                 {"text": text, "source": meta["source"], "page": meta["page"]}
             )
