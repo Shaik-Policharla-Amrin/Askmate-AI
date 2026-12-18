@@ -1,7 +1,6 @@
-venv/
 .env
-askmate.db
+venv/
 __pycache__/
 *.pyc
+askmate.db
 .streamlit/secrets.toml
-streamlit

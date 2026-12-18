@@ -9,6 +9,8 @@ import uuid
 from contextlib import closing
 import streamlit as st
 import os
+from rag import get_user_collection, index_pdf, retrieve_context
+from google.genai import types
 from dotenv import load_dotenv
 from google import genai
 
@@ -153,19 +155,33 @@ Use your tools for calculations, word counts and study plans."""
 # ---------- 5. Sidebar ----------
 with st.sidebar:
     st.header("🤖 AskMate AI")
+
     if st.button("＋ New chat", width="stretch", type="primary"):
         st.session_state.pop("chat_id", None)
+        st.rerun()
 
     st.caption("Your chats")
-    for cid, title in db("SELECT id, title FROM chats WHERE user = ? ORDER BY rowid DESC", (user,)):
+
+    for cid, title in db(
+        "SELECT id, title FROM chats WHERE user = ? ORDER BY rowid DESC",
+        (user,)
+    ):
         if st.button(title, key=cid, width="stretch"):
             st.session_state.chat_id = cid
+            st.rerun()
 
     st.divider()
     st.write(f"👤 {user}")
-    if st.session_state.get("chat_id") and st.button("Delete this chat", width="stretch"):
-        db("DELETE FROM chats WHERE id = ? AND user = ?", (st.session_state.pop("chat_id"), user))
+
+    if st.session_state.get("chat_id") and st.button(
+        "Delete this chat", width="stretch"
+    ):
+        db(
+            "DELETE FROM chats WHERE id = ? AND user = ?",
+            (st.session_state.pop("chat_id"), user)
+        )
         st.rerun()
+
     if st.button("Log out", width="stretch"):
         st.session_state.clear()
         st.rerun()
@@ -198,14 +214,59 @@ if question:
     with st.chat_message("user"):
         st.markdown(question)
 
-    history = [
-        types.Content(
-            role="user" if m["role"] == "user" else "model",
-            parts=[types.Part.from_text(text=m["content"])],
-        )
-        for m in messages
-    ]
+    # Build Gemini conversation history
+history = [
+    types.Content(
+        role="user" if m["role"] == "user" else "model",
+        parts=[
+            types.Part.from_text(text=m["content"])
+        ],
+    )
+    for m in messages
+]
 
+# Retrieve relevant document chunks
+retrieved = retrieve_context(
+    client,
+    collection,
+    question,
+    top_k=4
+)
+
+# Add retrieved context to the latest user message
+if retrieved:
+
+    context = "\n\n".join(
+        f"""
+        Source: {item['source']}
+        Page: {item['page']}
+        Content: {item['text']}
+        """
+        for item in retrieved
+    )
+
+    augmented_question = f"""
+    User question:
+    {question}
+
+    Retrieved document context:
+    {context}
+
+    Answer using the retrieved context when relevant.
+    Cite the source filename and page number.
+    If the documents do not contain the answer,
+    clearly say that the information was not found
+    in the uploaded documents.
+    """
+
+    history[-1] = types.Content(
+        role="user",
+        parts=[
+            types.Part.from_text(
+                text=augmented_question
+            )
+        ]
+    )
     with st.chat_message("assistant"):
         try:
             with st.spinner("Thinking..."):
