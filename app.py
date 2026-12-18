@@ -7,27 +7,25 @@ import os
 import sqlite3
 import uuid
 from contextlib import closing
-
 import streamlit as st
+import os
 from dotenv import load_dotenv
 from google import genai
-from google.genai import types
 
-# ---------- 1. Setup ----------
 load_dotenv()
-st.set_page_config(page_title="AskMate AI", page_icon="🤖", layout="centered")
 
-API_KEY = st.secrets.get(
-    "GEMINI_API_KEY",
-    os.getenv("GEMINI_API_KEY")
-)
+try:
+    API_KEY = st.secrets.get("GEMINI_API_KEY") or os.getenv("GEMINI_API_KEY")
+    MODEL = st.secrets.get("GEMINI_MODEL") or os.getenv("GEMINI_MODEL", "")
 
-MODEL = st.secrets.get(
-    "GEMINI_MODEL",
-    os.getenv("GEMINI_MODEL", "")
-).strip()
+except Exception:
+    API_KEY = os.getenv("GEMINI_API_KEY")
+    MODEL = os.getenv("GEMINI_MODEL", "")
+
+MODEL = MODEL.strip() if MODEL else ""
+
 if not API_KEY or not MODEL:
-    st.error("Add GEMINI_API_KEY and GEMINI_MODEL to your .env file.")
+    st.error("Gemini credentials are missing. Check Streamlit Secrets.")
     st.stop()
 
 client = genai.Client(api_key=API_KEY)
